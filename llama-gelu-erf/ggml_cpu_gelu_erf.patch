@@ -1,0 +1,392 @@
+diff --git a/ggml/src/ggml-cpu/vec.h b/ggml/src/ggml-cpu/vec.h
+--- a/ggml/src/ggml-cpu/vec.h
++++ b/ggml/src/ggml-cpu/vec.h
+@@ -1056,10 +1056,109 @@ inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
+ }
+ #endif
+ 
+-inline static void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x) {
++// Bitwise select avoids float branches so compilers vectorize the loop.
++inline static float ggml_select_f32(int test, float yes, float no) {
++    uint32_t y;
++    uint32_t n;
++    const uint32_t mask = -(uint32_t) (test != 0);
++    memcpy(&y, &yes, sizeof(y));
++    memcpy(&n, &no,  sizeof(n));
++    y = (mask & y) | (~mask & n);
++    memcpy(&yes, &y, sizeof(yes));
++    return yes;
++}
++
++// Degree-32 even Chebyshev approximation of GELU_erf(x) on [-5.5, 5.5]: u * (2.75 + u * g_even(u)), u = x / 5.5.
++// Binary32 constants for the fitted polynomial. See the standalone accuracy test.
++// Input is clamped to [-5.5, 5.5] before the basis so large finite x never raises FE_OVERFLOW.
++inline static float ggml_gelu_erf_fast_f32(float raw) {
++    const float x   = ggml_select_f32(raw < -5.5f, -5.5f, ggml_select_f32(raw > 5.5f, 5.5f, raw));
++    const float u   = x * 0x1.745d18p-3f; // 1 / 5.5
++    const float t2  = (u  + u)  * u  - 1.0f;
++    const float t4  = (t2 + t2) * t2 - 1.0f;
++    const float t8  = (t4 + t4) * t4 - 1.0f;
++    const float t16 = (t8 + t8) * t8 - 1.0f;
++
++    const float s1  = t2 * -0x1.0f8000p-18f + 0x1.44c000p-17f;
++    const float s2  = t2 * -0x1.50e000p-15f + 0x1.6be000p-14f;
++    const float s3  = t4 * s1 + s2;
++    const float s4  = t2 * -0x1.4a9280p-11f + 0x1.402080p-10f;
++    const float s5  = t2 * -0x1.fbd210p-9f  + 0x1.b70244p-8f;
++    const float s6  = t4 * s4 + s5;
++    const float s7  = t8 * s3 + s6;
++
++    const float s8  = t2 * -0x1.251cc4p-4f  + 0x1.c20bcep-4f;
++    const float s9  = t2 * -0x1.0179b0p-2f  + 0x1.637076p-2f;
++    const float s10 = t4 * s8 + s9;
++    const float s11 = t2 * -0x1.496522p+0f  + 0x1.a627fcp+0f;
++    const float s12 = t2 * -0x1.85ba70p+1f  + 0x1.52e08ap+2f;
++    const float s13 = t4 * s11 + s12;
++    const float s14 = t8 * s10 + s13;
++    const float s15 = t16 * s7 + s14;
++
++    const float val = u * (0x1.600000p+1f + u * s15);
++    return ggml_select_f32(raw != raw, raw, ggml_select_f32(raw > 5.5f, raw, ggml_select_f32(raw < -5.5f, 0.0f, val)));
++}
++
++// Negative tail uses exact erfcf in (-14.5, -4.5): below -14.5 erfcf underflows to 0, and on normal floats in [-4.5, -FLT_MIN] the polynomial stays strictly negative with <= 3.6% relative error (<= 2.65% with FMA).
++inline static void ggml_vec_gelu_erf_f32_sep(const int n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x) {
++    int has_neg_tail = 0;
+     for (int i = 0; i < n; ++i) {
+-        float xi = x[i];
+-        y[i] = ggml_gelu_erf_f32(xi);
++        const float xi = x[i];
++        has_neg_tail |= (xi < -4.5f) & (xi > -14.5f);
++        y[i] = ggml_gelu_erf_fast_f32(xi);
++    }
++    if (has_neg_tail) {
++        for (int i = 0; i < n; ++i) {
++            const float xi = x[i];
++            if (xi < -4.5f && xi > -14.5f) {
++                y[i] = 0.5f * xi * erfcf(-xi * SQRT_2_INV);
++            }
++        }
++    }
++}
++
++inline static int ggml_f32_disjoint(const float * a, const float * b, int n) {
++    const uintptr_t ua = (uintptr_t) a;
++    const uintptr_t ub = (uintptr_t) b;
++    const uintptr_t bytes = (uintptr_t) ((size_t) n * sizeof(float));
++    return (ua >= ub) ? (ua - ub >= bytes) : (ub - ua >= bytes);
++}
++
++inline static void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x) {
++    if (n <= 0) {
++        return;
++    }
++    if (ggml_f32_disjoint(y, x, n)) {
++        ggml_vec_gelu_erf_f32_sep(n, y, x);
++        return;
++    }
++    if (y != x) {
++        for (int i = 0; i < n; ++i) {
++            y[i] = ggml_gelu_erf_f32(x[i]);
++        }
++        return;
++    }
++    // Chunked scratch preserves x for the rare (-14.5, -4.5) erfcf tail when y == x.
++    float tmp[64];
++    for (int i = 0; i < n; ) {
++        const int m = (n - i < 64) ? (n - i) : 64;
++        int has_neg_tail = 0;
++        for (int j = 0; j < m; ++j) {
++            const float xj = y[i + j];
++            has_neg_tail |= (xj < -4.5f) & (xj > -14.5f);
++            tmp[j] = ggml_gelu_erf_fast_f32(xj);
++        }
++        if (has_neg_tail) {
++            for (int j = 0; j < m; ++j) {
++                const float xj = y[i + j];
++                if (xj < -4.5f && xj > -14.5f) {
++                    tmp[j] = 0.5f * xj * erfcf(-xj * SQRT_2_INV);
++                }
++            }
++        }
++        memcpy(y + i, tmp, (size_t) m * sizeof(float));
++        i += m;
+     }
+ }
+ 
+@@ -1641,10 +1740,35 @@ inline static void ggml_vec_swiglu_bf16(const int n, ggml_bf16_t * y, const ggml
+     }
+ }
+ 
++inline static void ggml_vec_geglu_erf_f32_sep(const int n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float * GGML_RESTRICT g) {
++    int has_neg_tail = 0;
++    for (int i = 0; i < n; ++i) {
++        const float xi = x[i];
++        has_neg_tail |= (xi < -4.5f) & (xi > -14.5f);
++        y[i] = ggml_gelu_erf_fast_f32(xi) * g[i];
++    }
++    if (has_neg_tail) {
++        for (int i = 0; i < n; ++i) {
++            const float xi = x[i];
++            if (xi < -4.5f && xi > -14.5f) {
++                y[i] = 0.5f * xi * erfcf(-xi * SQRT_2_INV) * g[i];
++            }
++        }
++    }
++}
++
+ inline static void ggml_vec_geglu_erf_f32(const int n, float * y, const float * x, const float * g) {
++    if (n <= 0) {
++        return;
++    }
++    if (ggml_f32_disjoint(y, x, n) && ggml_f32_disjoint(y, g, n)) {
++        ggml_vec_geglu_erf_f32_sep(n, y, x, g);
++        return;
++    }
+     for (int i = 0; i < n; ++i) {
+-        float xi = x[i];
+-        y[i] = ggml_gelu_erf_f32(xi) * g[i];
++        const float xi = x[i];
++        const float gi = g[i];
++        y[i] = ((xi < -4.5f && xi > -14.5f) ? (0.5f * xi * erfcf(-xi * SQRT_2_INV)) : ggml_gelu_erf_fast_f32(xi)) * gi;
+     }
+ }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 3c61e1c..d6977dc 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -419,6 +419,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
++    llama_build_and_test(test-gelu-erf.cpp  LABEL "main behavior backend"  LINK ggml)
+ endif()
+ 
+ # libmtmd
+diff --git a/tests/test-gelu-erf.cpp b/tests/test-gelu-erf.cpp
+new file mode 100644
+index 0000000..59f946b
+--- /dev/null
++++ b/tests/test-gelu-erf.cpp
+@@ -0,0 +1,220 @@
++// test-gelu-erf.cpp: validate the F32 gelu_erf and geglu_erf CPU kernels against double-precision erfc.
++//
++// test-backend-ops uses the CPU backend as its reference, so it cannot catch errors in the CPU kernels themselves.
++// This test validates ggml_gelu_erf, ggml_gelu_erf_inplace, ggml_geglu_erf_split, ggml_geglu_erf (packed), and ggml_geglu_erf_swapped against 0.5 * x * erfc(-x / sqrt(2)) in double precision.
++
++#include "ggml.h"
++#include "ggml-cpu.h"
++
++#include <cfenv>
++#include <cfloat>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static const double SQRT_2_INV_REF = 0.70710678118654752440084436210484;
++
++static double gelu_erf_ref(double x) {
++    return 0.5 * x * std::erfc(-x * SQRT_2_INV_REF);
++}
++
++// Deterministic LCG mapped to [-1, 1]
++static uint64_t g_rng = 0x12345678ULL;
++static float frand(void) {
++    g_rng = g_rng * 6364136223846793005ULL + 1442695040888963407ULL;
++    return (float) ((g_rng >> 33) & 0xffffff) / (float) 0x800000 - 1.0f;
++}
++
++static std::vector<float> make_inputs(void) {
++    std::vector<float> x;
++    for (int i = 0; i <= 200000; i++) {
++        x.push_back(-10.0f + 20.0f * (float) i / 200000.0f);
++    }
++    // Dense sampling around the negative crossover and endpoint [-5.5, -4.0]
++    for (int i = 0; i <= 10000; i++) {
++        x.push_back(-5.5f + 1.5f * (float) i / 10000.0f);
++    }
++    for (int i = 0; i <= 2000; i++) {
++        x.push_back(-150.0f + 300.0f * (float) i / 2000.0f);
++    }
++    const float neg_tail[] = {
++        -14.2f, -12.0f, -10.0f, -8.0f, -6.0f,
++        -5.499f, -5.49f, -5.46822166f, -5.0f, -4.5001f, -4.5f, -4.4999f,
++        -4.488518715f, -4.482718468f, -4.328281403f, -4.306128502f, -3.548648357f,
++        -0x1p-148f, 5.123574734f, 5.277013779f,
++    };
++    for (float v : neg_tail) {
++        x.push_back(v);
++    }
++    const float edge[] = { 100.0f, 150.0f, 65504.0f, 65520.0f, 1e5f, 1e10f, 1e30f, FLT_MAX, 1e-30f, FLT_MIN, FLT_MIN / 16, 0.0f };
++    for (float v : edge) {
++        x.push_back(v);
++        x.push_back(-v);
++    }
++    return x;
++}
++
++// Tolerance scales the absolute floor by |gate| because geglu(x, g) = gelu_erf(x) * g multiplies gelu_erf's absolute error by |g|.
++static bool matches(float y, double ref, double scale = 1.0) {
++    if (std::isnan(ref)) {
++        return std::isnan(y);
++    }
++    if (std::isinf(ref)) {
++        return (double) y == ref;
++    }
++    return std::fabs((double) y - ref) <= 1e-6 * scale + 1e-6 * std::fabs(ref);
++}
++
++static int check(const float * x, const float * g, int64_t n, double gate_scale = 1.0) {
++    ggml_init_params params = {
++        /* .mem_size   = */ (size_t) 128 << 20,
++        /* .mem_base   = */ NULL,
++        /* .no_alloc   = */ false,
++    };
++    ggml_context * ctx = ggml_init(params);
++
++    ggml_tensor * a      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
++    ggml_tensor * a_ip   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
++    ggml_tensor * b      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
++    ggml_tensor * packed = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * n);
++    ggml_tensor * pswap  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * n);
++    memcpy(a->data,    x, (size_t) n * sizeof(float));
++    memcpy(a_ip->data, x, (size_t) n * sizeof(float));
++    memcpy(b->data,    g, (size_t) n * sizeof(float));
++    memcpy((float *) packed->data,     x, (size_t) n * sizeof(float));
++    memcpy((float *) packed->data + n, g, (size_t) n * sizeof(float));
++    memcpy((float *) pswap->data,      g, (size_t) n * sizeof(float));
++    memcpy((float *) pswap->data + n,  x, (size_t) n * sizeof(float));
++
++    ggml_tensor * y_gelu    = ggml_gelu_erf(ctx, a);
++    ggml_tensor * y_gelu_ip = ggml_gelu_erf_inplace(ctx, a_ip);
++    ggml_tensor * y_geglu   = ggml_geglu_erf_split(ctx, a, b);
++    ggml_tensor * y_packed  = ggml_geglu_erf(ctx, packed);
++    ggml_tensor * y_swapped = ggml_geglu_erf_swapped(ctx, pswap);
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, y_gelu);
++    ggml_build_forward_expand(gf, y_gelu_ip);
++    ggml_build_forward_expand(gf, y_geglu);
++    ggml_build_forward_expand(gf, y_packed);
++    ggml_build_forward_expand(gf, y_swapped);
++    ggml_graph_compute_with_ctx(ctx, gf, 1);
++
++    int    bad     = 0;
++    double max_abs = 0.0;
++    double max_err = 0.0;
++    for (int64_t i = 0; i < n; i++) {
++        const double r0 = gelu_erf_ref(x[i]);
++        const double r1 = r0 * g[i];
++        const float  y0 = ((const float *) y_gelu->data)[i];
++        const float  yi = ((const float *) y_gelu_ip->data)[i];
++        const float  y1 = ((const float *) y_geglu->data)[i];
++        const float  yp = ((const float *) y_packed->data)[i];
++        const float  ys = ((const float *) y_swapped->data)[i];
++        if (std::isfinite(r0) && std::isfinite(y0)) {
++            const double ae = std::fabs((double) y0 - r0);
++            max_abs = std::fmax(max_abs, ae);
++            max_err = std::fmax(max_err, ae / (1.0 + std::fabs(r0)));
++        }
++        if (!matches(y0, r0)) {
++            if (bad < 3) {
++                printf("  gelu_erf(%g) = %g, expected %g\n", x[i], y0, r0);
++            }
++            bad++;
++        }
++        if (memcmp(&y0, &yi, sizeof(float)) != 0) {
++            if (bad < 3) {
++                printf("  gelu_erf_inplace(%g) = %g, expected %g\n", x[i], yi, y0);
++            }
++            bad++;
++        }
++        if (!matches(y1, r1, gate_scale) || memcmp(&y1, &yp, sizeof(float)) != 0 || memcmp(&y1, &ys, sizeof(float)) != 0) {
++            if (bad < 3) {
++                printf("  geglu_erf(%g, %g) = (%g, %g, %g), expected %g\n", x[i], g[i], y1, yp, ys, r1);
++            }
++            bad++;
++        }
++        // Negative inputs must never produce positive outputs, and normal negative inputs in (-13, -FLT_MIN] stay strictly negative.
++        if (x[i] < 0.0f && y0 > 0.0f) {
++            if (bad < 3) {
++                printf("  gelu_erf(%g) reversed sign to %g, expected %g\n", x[i], y0, r0);
++            }
++            bad++;
++        }
++        if (x[i] <= -FLT_MIN && x[i] > -13.0f && y0 >= 0.0f) {
++            if (bad < 3) {
++                printf("  gelu_erf(%g) collapsed to %g, expected %g\n", x[i], y0, r0);
++            }
++            bad++;
++        }
++        if (x[i] == 0.0f && (y0 != 0.0f || std::signbit(y0) != std::signbit(x[i]))) {
++            if (bad < 3) {
++                printf("  gelu_erf(%g) = %g (wrong zero or sign)\n", x[i], y0);
++            }
++            bad++;
++        }
++    }
++    printf("gelu_erf n=%6d (gscale=%.0f): max abs %.2e, max norm %.2e, %d mismatches %s\n",
++           (int) n, gate_scale, max_abs, max_err, bad, bad == 0 ? "OK" : "FAIL");
++
++    ggml_free(ctx);
++    return bad;
++}
++
++static int check_no_overflow(void) {
++    const float large[] = { -FLT_MAX, -1e30f, -150.0f, -100.0f, 100.0f, 150.0f, 1e30f, FLT_MAX };
++    const int64_t n = (int64_t) (sizeof(large) / sizeof(large[0]));
++    ggml_init_params params = { (size_t) 1 << 20, NULL, false };
++    ggml_context * ctx = ggml_init(params);
++    ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
++    memcpy(a->data, large, (size_t) n * sizeof(float));
++    ggml_tensor * y = ggml_gelu_erf(ctx, a);
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, y);
++
++    std::feclearexcept(FE_ALL_EXCEPT);
++    ggml_graph_compute_with_ctx(ctx, gf, 1);
++    const int exc = std::fetestexcept(FE_OVERFLOW | FE_INVALID);
++    printf("gelu_erf FE_OVERFLOW|FE_INVALID on large finite inputs: 0x%x %s\n", exc, exc == 0 ? "OK" : "FAIL");
++    ggml_free(ctx);
++    return exc != 0;
++}
++
++int main(void) {
++    const std::vector<float> x = make_inputs();
++    std::vector<float> g(x.size());
++    for (float & v : g) {
++        v = frand();
++    }
++
++    int fails = 0;
++
++    // every input in one call with gates in [-1, 1]
++    fails += check(x.data(), g.data(), (int64_t) x.size(), 1.0) != 0;
++
++    // gates outside [-1, 1], including +/-4, +/-16, +/-64 on the negative tail and worst-case points
++    const float tail_x[] = { -5.46822166f, -5.499f, -5.49f, -4.5001f, -4.5f, -4.4999f, -4.482718468f, -4.306128502f, -2.0f, -0.5f, 0.0f, 1.0f, 5.277013779f, 5.5f };
++    const int64_t nt = (int64_t) (sizeof(tail_x) / sizeof(tail_x[0]));
++    for (float gs : { 4.0f, 16.0f, 64.0f }) {
++        std::vector<float> gt(nt);
++        for (int64_t i = 0; i < nt; i++) {
++            gt[i] = (i % 2 == 0) ? gs : -gs;
++        }
++        fails += check(tail_x, gt.data(), nt, (double) gs) != 0;
++    }
++
++    // no spurious FE_OVERFLOW / FE_INVALID on large finite inputs
++    fails += check_no_overflow();
++
++    // short and chunk-boundary lengths end on the edge values and leave a tail after the vector loop
++    const int64_t lengths[] = { 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 23, 31, 33, 63, 64, 65, 129 };
++    for (int64_t n : lengths) {
++        const int64_t off = (int64_t) x.size() - n;
++        fails += check(x.data() + off, g.data() + off, n, 1.0) != 0;
++    }
++
++    printf(fails == 0 ? "all gelu_erf checks passed\n" : "%d gelu_erf checks FAILED\n", fails);
++    return fails == 0 ? 0 : 1;
++}
